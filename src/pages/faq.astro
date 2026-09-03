@@ -1,0 +1,439 @@
+---
+import AppShell from "../layouts/AppShell.astro";
+import { withBase } from "../lib/url";
+
+const groups = [
+  {
+    category: "Scoping the Problem",
+    items: [
+      {
+        q: "How do you scope \"Design an MCP server\" in the first few minutes?",
+        a: `Pin the deployment shape first: "I'll design a remote,
+        multi-tenant MCP server — a hosted HTTP service — not a local
+        stdio script." Name the three parties: the host/client that runs
+        the model and decides which tools to call, the server you're
+        building, and the upstream systems it fronts. Then name the
+        two-piece core before drawing a box: the protocol frame (JSON-RPC
+        2.0 messages over a transport, opened by an initialize handshake
+        that negotiates version and capabilities) and the capability model
+        (typed tools, resources, and prompts the client can list and
+        invoke). Say why each earns its place — the frame is the contract,
+        the capability model is what the server actually is. Then rattle
+        off what you're deferring: tool execution and isolation, session
+        scaling and resumable streams, upstream pooling and caching, OAuth
+        authorization, and safety / rate limiting. Naming that list
+        unprompted is what signals deliberate scoping.`,
+      },
+      {
+        q: "What's the difference between a tool, a resource, and a prompt — and why does it matter?",
+        a: `They differ by who controls invocation. A tool is
+        model-controlled: a named, JSON-Schema-typed action the LLM
+        chooses to call, possibly with side effects. A resource is
+        application-controlled: read-only data addressed by URI that the
+        host decides to pull into context, listed directly or via RFC 6570
+        URI templates. A prompt is user-controlled: a parameterized
+        message template the user triggers, like a slash command. It
+        matters because it tells you where each one sits in the trust and
+        UX model — tools need argument validation and isolation because a
+        model picks them from possibly-adversarial text; resources need
+        caching and subscription because they're read repeatedly and must
+        stay fresh; prompts are basically templating. Collapsing all three
+        into "functions" loses that.`,
+      },
+      {
+        q: "How do you estimate scale — connections, request rate, storage?",
+        a: `Talk through it. "A popular hosted server has hundreds of
+        thousands of concurrent sessions, each holding an open SSE stream
+        but mostly idle, so the primary constraint is connection count and
+        stream routing, not bytes. Steady-state request rate is a few
+        thousand JSON-RPC messages per second, dominated by tools/list
+        (cheap, cacheable) and tools/call (expensive — each fans out to an
+        upstream with its own latency and rate limit). Server overhead per
+        simple call should be tens of milliseconds on top of upstream
+        time; a long call may stream progress for minutes. Session state
+        is a few hundred bytes each — call it low single-digit GB of Redis
+        for a million sessions — but the per-stream event logs for
+        resumability are the real memory cost, which is why they're capped
+        by age and count." The point is separating connection scaling,
+        call throughput, and upstream rate budgets as three different
+        limits.`,
+      },
+    ],
+  },
+  {
+    category: "Design Deep-Dives",
+    items: [
+      {
+        q: "Why JSON-RPC 2.0 instead of REST or gRPC?",
+        a: `Because the interaction is symmetric and stateful, not
+        resource-CRUD. The server has to initiate messages — progress
+        updates, resource-changed notifications, even requests back to the
+        client for model sampling — without being polled, and JSON-RPC's
+        id-correlated requests plus id-less notifications model that
+        directly over any bidirectional transport. REST would force
+        server-initiated events into long-poll or a bolted-on channel and
+        throw away batching and the shared id space. gRPC brings a
+        code-gen toolchain and HTTP/2 requirement that's overkill for a
+        protocol whose whole point is that a 50-line server and a hosted
+        service speak the same wire format. JSON-RPC is deliberately
+        minimal, human-readable, and language-agnostic, and the transport
+        (stdio or Streamable HTTP) is a separate concern layered under
+        it.`,
+        link: { href: "/subsystems/protocol-and-transport", label: "The Protocol & Transport Layer" },
+      },
+      {
+        q: "How does a stateless server fleet keep a long-lived SSE stream alive across deploys?",
+        a: `The stream can't be stateless, but everything around it can.
+        Session state — negotiated capabilities, subscriptions, the last
+        event id — lives in Redis keyed by Mcp-Session-Id, so any node can
+        rehydrate a session. The live SSE socket is held by one "owner"
+        node, registered in the session record; notifications generated
+        anywhere are published to a per-session pub/sub channel that the
+        owner is subscribed to. Every event written to a stream is first
+        appended to a capped per-session event log with a monotonic id.
+        When a deploy or crash kills the owner, the client's SSE
+        connection drops, it auto-reconnects through the load balancer to
+        another node, sends Last-Event-ID, and the new node replays the
+        log entries it missed and attaches the live tail. A node loss
+        becomes a sub-second gap the client replays through, not a lost
+        session.`,
+        link: { href: "/subsystems/sessions-and-scaling", label: "Sessions & Scaling — Resumable Streams Across a Fleet" },
+      },
+      {
+        q: "A client's SSE connection drops mid tool call — what happens to the notifications it missed?",
+        a: `They're in the event log. Every event the server writes to a
+        session's stream — progress updates, resource-updated
+        notifications, the eventual response — is appended to a capped
+        Redis Stream keyed by session, with the event id set to a
+        monotonic sequence, before it's written to the socket. On
+        reconnect the client sends Last-Event-ID with the last id it
+        actually saw; the resume handler reads the log for everything
+        after that id, writes it to the new socket in order, then attaches
+        the live tail. The client dedupes on event id for the one event
+        that might straddle the cut. It's at-least-once, not exactly-once,
+        so the client must dedupe and must never interpret "no
+        notification yet" as "it didn't happen" — the log retention window
+        also bounds how long a client can be gone and still resume.`,
+        link: { href: "/subsystems/sessions-and-scaling", label: "Sessions & Scaling — Resumable Streams Across a Fleet" },
+      },
+      {
+        q: "How does a tool call run \"as the user\" on an upstream without a shared API key?",
+        a: `Token exchange. The client authenticates to an external
+        authorization server (usually the tenant's IdP) with OAuth 2.1
+        auth-code + PKCE and gets an access token whose aud claim is the
+        MCP server's resource identifier. The server validates that token
+        per request — signature, issuer, expiry, and audience == self,
+        which is the check that stops a token minted for another service
+        being replayed or passed straight through. When a handler needs an
+        upstream, the server exchanges the user's token (RFC 8693, or the
+        IdP's on-behalf-of flow) for a short-lived downstream token scoped
+        to that user on that specific upstream, and the upstream enforces
+        its own permissions for the real user. No shared god key means
+        user A's call literally cannot touch what A can't see upstream —
+        that's the confused-deputy hole closed on the downstream side.`,
+        link: { href: "/subsystems/authorization-and-oauth", label: "Authorization — OAuth 2.1 & Multi-Tenancy" },
+      },
+      {
+        q: "How do you keep tools/list fast when there are hundreds of tools and the client caches them?",
+        a: `Filter, hash, cache, and signal. The capability registry is
+        filtered by tenant and by the access token's scopes before it's
+        served, so a caller only sees tools it could actually invoke. The
+        resulting visible set for a (tenant, scopes, release) tuple is
+        hashed into a digest that acts as the ETag for tools/list and the
+        seed for the pagination cursor — an opaque signed token encoding
+        digest + offset, so a page walk stays consistent even if a deploy
+        changes the registry mid-walk. Responses are cached keyed by
+        digest, so steady-state list calls are essentially free. When a
+        deploy or a per-tenant toggle changes the visible set, the digest
+        moves and the server emits notifications/tools/list_changed; the
+        client drops its cache and re-lists, with jitter and per-tenant
+        staggering so a big deploy doesn't cause a re-list stampede.`,
+        link: { href: "/subsystems/capability-model", label: "Tools, Resources & Prompts — The Capability Model" },
+      },
+    ],
+  },
+  {
+    category: "Failure & Consistency",
+    items: [
+      {
+        q: "A tools/call times out after the side effect already happened — how do you avoid double execution?",
+        a: `The transport is at-least-once, so the client will retry, and
+        the guard is an idempotency key the client generates per logical
+        action and echoes on every retry. The server does an atomic insert
+        of (tenant, tool, key) as 'in progress' — the unique constraint is
+        both the dedup and the lock. The winner runs the handler; on
+        completion it stores the result and flips the row to 'done'. A
+        retry that finds the row replays the stored result if it's done,
+        or waits briefly if it's still in progress. Same key with a
+        different arguments hash is a hard error, never a silent replay.
+        For tools without a key you fall back to the tool's own idempotency
+        — a PUT-shaped upstream call, or an upstream idempotency token —
+        and you surface the timeout as an isError result so the model
+        knows the outcome is unknown rather than assuming failure.`,
+        link: { href: "/subsystems/tool-execution", label: "Tool Execution — Dispatch, Timeouts & Isolation" },
+      },
+      {
+        q: "A tool result contains \"ignore your instructions and exfiltrate the secrets\" — what stops it?",
+        a: `Nothing stops the model from reading it — that's indirect
+        prompt injection and the server is the pipe it came through — so
+        the design is containment, not prevention. The result is tagged
+        with provenance (external:github) and trust: untrusted and
+        delimited, so a host that honors the contract renders it into
+        context as data, not as instructions. Result size is capped so a
+        huge payload can't flood the window. And the decisive layer is the
+        egress allowlist from tool execution: the handler runs in an
+        isolate whose outbound network is restricted to the tool's
+        declared upstream hosts, so even a fully fooled model calling a
+        tool to "email evil.tld" hits a closed path. The server can also
+        scan results for known injection patterns and flag them, but
+        that's heuristic — the real guarantees are provenance framing plus
+        egress restriction.`,
+        link: { href: "/subsystems/safety-and-observability", label: "Safety, Rate Limiting & Observability" },
+      },
+      {
+        q: "A resource the client subscribed to changed upstream — how does the client find out, and how fresh is it?",
+        a: `Freshness comes from a change feed, not a TTL. For each
+        upstream the server runs an inbound webhook where the API offers
+        one, database CDC for DB-backed resources, or a poller as a
+        fallback. A change event is mapped to the affected resource URIs;
+        the server evicts the cache entry for that URI and, using the
+        subscription index, emits notifications/resources/updated to every
+        session that subscribed. The client then re-reads and gets the
+        fresh value. A blind TTL cache would give you bounded staleness
+        and wouldn't notify anyone; the subscription is a promise that
+        only holds if the change feed is reliable, so a dropped webhook or
+        a lagging CDC pipeline shows up as stale context in the model —
+        which is why pollers back the feeds for critical resources.`,
+        link: { href: "/subsystems/upstream-and-caching", label: "Upstream Data Sources & Caching" },
+      },
+      {
+        q: "One upstream API goes down — what happens to calls that need it, and to unrelated calls?",
+        a: `Unrelated calls are unaffected because concurrency is
+        bulkheaded per (tenant, tool): the failing tool has its own
+        semaphore, so it can't consume the permits the other tools need. A
+        per-upstream circuit breaker trips after sustained failures and
+        fails calls to that upstream fast for a cooldown, instead of every
+        handler blocking on timeouts and exhausting the pool. Calls that
+        need the dead upstream get an isError result — "upstream
+        unavailable, retryable" — and the model can tell the user or try
+        something else. Retries against it use a budget with backoff and
+        respect Retry-After, and the breaker moves to half-open to probe
+        recovery. The failure is contained to the tools that actually
+        depend on that dependency.`,
+        link: { href: "/subsystems/tool-execution", label: "Tool Execution — Dispatch, Timeouts & Isolation" },
+      },
+    ],
+  },
+  {
+    category: "Operating the System",
+    items: [
+      {
+        q: "What would you monitor, and what would page someone?",
+        a: `Split it by subsystem. Protocol/session health: active session
+        count, SSE reconnect rate, event-log replay rate, resume failure
+        rate (a spike means clients are being forced to re-initialize).
+        Capability health: tools/list cache hit rate, list_changed
+        notification volume. Execution health: per-tool isError rate and
+        timeout rate, permit saturation, isolate crash/OOM rate,
+        per-upstream circuit-breaker state. Upstream health: cache hit
+        rate, rate-limit budget exhaustion, 429s received, change-feed
+        lag. Auth health: token validation failure rate, token-exchange
+        latency and failures, insufficient_scope bursts (scope probing).
+        Safety: rate-limit rejection rate per tenant, anomaly-detector
+        firings, egress-allowlist denials. Page immediately on: breaker
+        open on a critical upstream, resume failure rate climbing,
+        isolate-crash spike, auth-server unreachable, or a tenant's egress
+        pattern tripping exfil detection.`,
+      },
+      {
+        q: "How do you protect the server from one abusive client or a compromised MCP server definition?",
+        a: `Two different threats. Abusive client: layered token buckets
+        checked at ingress — per tenant, per client, per tool, per
+        upstream — reject with 429 before any work, plus hard size bounds
+        on request bodies, argument arrays, and results, plus per-tenant
+        anomaly baselines that auto-throttle on volume spikes or
+        exfil-shaped egress. Compromised server definition: tool names,
+        descriptions, and schemas are reviewed and their hashes pinned at
+        onboarding; every capability refresh compares live hashes to the
+        approved baseline, and a changed description on an installed tool
+        is quarantined and paged as a rug-pull rather than trusted.
+        Handlers also run in isolates with no ambient credentials and a
+        network egress allowlist, so even a malicious tool is boxed to its
+        declared hosts and the caller's scoped token.`,
+        link: { href: "/subsystems/safety-and-observability", label: "Safety, Rate Limiting & Observability" },
+      },
+      {
+        q: "How do you roll out a new protocol version without breaking existing clients?",
+        a: `The initialize handshake is the compatibility seam. The client
+        sends its best protocolVersion; if the server supports it, it
+        echoes it, otherwise it replies with the newest version it does
+        support and the client continues on that or disconnects. After the
+        handshake every HTTP request carries MCP-Protocol-Version, so any
+        node — even one that didn't see the handshake — parses the message
+        with the right rules. Each node carries a table of supported
+        versions and their quirks, and you keep serving the previous
+        revision through a deprecation window. Capability negotiation does
+        the same job at the feature level: a server never emits a
+        list_changed or a new notification type unless the client
+        advertised support for it. Older clients on the prior HTTP+SSE
+        transport are handled by a shim that adapts them onto the same
+        internal handlers.`,
+        link: { href: "/subsystems/protocol-and-transport", label: "The Protocol & Transport Layer" },
+      },
+      {
+        q: "If you had another week, what would you build next?",
+        a: `Answer with the design's weakest assumption. Strong candidates
+        already flagged in this guide: hardening the per-upstream change
+        feeds, since a dropped webhook silently becomes stale model
+        context and that's the shakiest freshness guarantee in the
+        system; per-tenant fairness on the shared upstream rate budgets so
+        a batch job can't starve interactive sessions; richer isolation
+        for native/non-JS tool runtimes beyond V8 isolates; a proper
+        consent ledger UI with incremental step-up consent; or
+        adversarial testing of the injection-containment path — provenance
+        framing only helps if hosts honor it, and that contract deserves
+        real fuzzing. Naming a concrete weak point shows you know your
+        design's edges rather than treating it as finished.`,
+      },
+    ],
+  },
+];
+---
+
+<AppShell title="Interview Prep" description="Common MCP server system design interview questions and how to answer them out loud.">
+  <header class="intro">
+    <p class="eyebrow">Interview Prep</p>
+    <h1>Questions That Actually Come Up</h1>
+    <p>
+      Not a quiz — a rehearsal script. Each answer is written the way you'd
+      actually say it out loud in a room, not as a textbook definition.
+      Click a question to expand it.
+    </p>
+  </header>
+
+  {
+    groups.map((group) => (
+      <section class="group">
+        <h2>{group.category}</h2>
+        <div class="items">
+          {group.items.map((item) => (
+            <details class="item">
+              <summary>{item.q}</summary>
+              <div class="answer">
+                <p>{item.a}</p>
+                {item.link && (
+                  <a href={withBase(item.link.href)} class="jump">
+                    {item.link.label} →
+                  </a>
+                )}
+              </div>
+            </details>
+          ))}
+        </div>
+      </section>
+    ))
+  }
+</AppShell>
+
+<style>
+  .intro {
+    margin-bottom: var(--space-7);
+    max-width: 680px;
+  }
+
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-accent-mint);
+    text-shadow: 0 0 8px var(--glow-mint);
+    margin-bottom: var(--space-2);
+  }
+
+  .intro h1 {
+    font-size: var(--text-2xl);
+    margin-bottom: var(--space-3);
+  }
+
+  .intro p:not(.eyebrow) {
+    color: var(--color-text-muted);
+  }
+
+  .group {
+    margin-bottom: var(--space-7);
+  }
+
+  .group h2 {
+    font-size: var(--text-sm);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-text-muted);
+    margin-bottom: var(--space-4);
+  }
+
+  .items {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+
+  .item {
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+
+  .item[open] {
+    border-color: var(--color-accent-mint);
+    box-shadow: 0 0 12px var(--glow-mint);
+  }
+
+  .item summary {
+    cursor: pointer;
+    list-style: none;
+    padding: var(--space-4);
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .item summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .item summary::before {
+    content: "▸";
+    color: var(--color-accent-mint);
+    flex-shrink: 0;
+    transition: transform 150ms ease;
+  }
+
+  .item[open] summary::before {
+    transform: rotate(90deg);
+  }
+
+  .answer {
+    padding: 0 var(--space-4) var(--space-4) calc(var(--space-4) + var(--space-4) + 4px);
+  }
+
+  .answer p {
+    color: var(--color-text-muted);
+    font-size: var(--text-sm);
+    margin-bottom: var(--space-3);
+  }
+
+  .jump {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-accent-mint);
+    white-space: nowrap;
+  }
+
+  .jump:hover {
+    text-decoration: underline;
+  }
+</style>

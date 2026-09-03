@@ -1,0 +1,45 @@
+{
+  "basic": {
+    "nodes": [
+      { "id": "handler", "label": "Tool Handler", "x": 120, "y": 115, "description": "Builds a fresh HTTP client on every call with a hardcoded API key and the library's default timeout." },
+      { "id": "call", "label": "New Connection", "x": 380, "y": 115, "description": "New TCP + TLS handshake per request. No reuse, no limit on how many run at once." },
+      { "id": "upstream", "label": "Upstream API", "x": 640, "y": 115, "description": "Returns data — or a 429 once enough handlers hit it at the same time, with no coordination to back off." }
+    ],
+    "edges": [
+      { "from": "handler", "to": "call" },
+      { "from": "call", "to": "upstream" }
+    ]
+  },
+  "scaled": {
+    "nodes": [
+      { "id": "handler", "label": "Tool Handler", "x": 100, "y": 120, "description": "Calls resources/read or a tool that needs upstream data through a shared connector, not its own client." },
+      { "id": "cache", "label": "Read Cache", "x": 320, "y": 120, "description": "Keyed by (upstream, resource URI, caller scope). Hit → return without touching upstream. TTL per resource type." },
+      { "id": "connector", "label": "Pooled Connector", "x": 540, "y": 120, "description": "One warm connection pool per (tenant, upstream) with a per-call timeout, bounded pool size, and retry-with-backoff on 5xx." },
+      { "id": "budget", "label": "Rate-Limit Budget", "x": 760, "y": 120, "description": "Token bucket sized to the upstream's published limit, shared across nodes. Empty → queue briefly or return a retryable busy result." },
+      { "id": "upstream", "label": "Upstream API", "x": 760, "y": 245, "description": "Sees a steady, capped request rate from one pool instead of a spiky swarm of fresh connections." }
+    ],
+    "edges": [
+      { "from": "handler", "to": "cache" },
+      { "from": "cache", "to": "connector" },
+      { "from": "connector", "to": "budget" },
+      { "from": "budget", "to": "upstream" }
+    ]
+  },
+  "advanced": {
+    "nodes": [
+      { "id": "feed", "label": "Change Feed", "x": 110, "y": 60, "description": "Upstream webhook, DB CDC stream, or a poller. Maps an upstream change to the affected resource URIs." },
+      { "id": "invalidate", "label": "Invalidate + Notify", "x": 350, "y": 60, "description": "Evicts the cache entry and emits notifications/resources/updated to every session subscribed to that URI." },
+      { "id": "coalesce", "label": "Single-Flight", "x": 590, "y": 60, "description": "Concurrent misses for the same key wait on one in-flight upstream call and share its result — no stampede on expiry." },
+      { "id": "tiered", "label": "Tiered Cache", "x": 350, "y": 190, "description": "Per-node in-memory L1 for hot keys, shared Redis L2 for the fleet. Stale-while-revalidate within a bounded age." },
+      { "id": "fairness", "label": "Per-Tenant Quotas", "x": 590, "y": 190, "description": "The shared upstream budget is partitioned so one busy tenant can't consume the whole limit and starve the rest." },
+      { "id": "negative", "label": "Negative Cache", "x": 810, "y": 125, "description": "404s and auth failures are cached briefly so a bad URI in a loop doesn't hammer the upstream." }
+    ],
+    "edges": [
+      { "from": "feed", "to": "invalidate" },
+      { "from": "invalidate", "to": "coalesce" },
+      { "from": "coalesce", "to": "tiered" },
+      { "from": "coalesce", "to": "fairness" },
+      { "from": "coalesce", "to": "negative" }
+    ]
+  }
+}

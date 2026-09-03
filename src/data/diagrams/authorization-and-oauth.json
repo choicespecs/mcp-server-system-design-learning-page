@@ -1,0 +1,45 @@
+{
+  "basic": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 120, "y": 115, "description": "Sends a static secret in an Authorization header, configured once by hand." },
+      { "id": "check", "label": "Key Compare", "x": 380, "y": 115, "description": "Server compares the header to an environment variable. Match → allow everything; mismatch → 401." },
+      { "id": "run", "label": "Run as One Identity", "x": 640, "y": 115, "description": "Every tool call uses the server's own upstream credentials. No per-user identity, no per-tool scoping." }
+    ],
+    "edges": [
+      { "from": "client", "to": "check" },
+      { "from": "check", "to": "run" }
+    ]
+  },
+  "scaled": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 100, "y": 120, "description": "Runs OAuth 2.1 authorization-code + PKCE against the auth server, gets a short-lived access token, sends it as a Bearer on every request." },
+      { "id": "as", "label": "Authorization Server", "x": 320, "y": 120, "description": "Authenticates the user, shows a consent screen for requested scopes, issues an access token whose aud claim is this MCP server's resource identifier." },
+      { "id": "verify", "label": "Token Verify", "x": 540, "y": 120, "description": "Server checks signature (JWKS), expiry, issuer, and that aud matches itself — rejecting tokens minted for anything else." },
+      { "id": "scopes", "label": "Scope → Tool Gate", "x": 760, "y": 120, "description": "Each tool declares required scopes. tools/list hides tools the token can't use; tools/call rejects out-of-scope calls." },
+      { "id": "upstream", "label": "Upstream (server creds)", "x": 760, "y": 245, "description": "Handlers still use the server's shared upstream credentials — identity is authenticated but not yet propagated downstream." }
+    ],
+    "edges": [
+      { "from": "client", "to": "as" },
+      { "from": "as", "to": "verify" },
+      { "from": "verify", "to": "scopes" },
+      { "from": "scopes", "to": "upstream" }
+    ]
+  },
+  "advanced": {
+    "nodes": [
+      { "id": "metadata", "label": "Protected Resource Metadata", "x": 110, "y": 60, "description": "Server publishes /.well-known/oauth-protected-resource pointing at its auth server(s). A 401 carries WWW-Authenticate so the client can discover where to authenticate." },
+      { "id": "dcr", "label": "Dynamic Client Reg", "x": 350, "y": 60, "description": "Clients register themselves with the auth server at runtime (RFC 7591) instead of every client being pre-provisioned." },
+      { "id": "split", "label": "RS / AS Split", "x": 590, "y": 60, "description": "The MCP server is only a resource server: it validates tokens and never issues them. Auth is a separate, dedicated service (often the enterprise IdP)." },
+      { "id": "exchange", "label": "Token Exchange", "x": 350, "y": 190, "description": "Per call, the server exchanges the user's token for a downstream token scoped to that user on the specific upstream (RFC 8693) — no shared upstream key." },
+      { "id": "consent", "label": "Consent Ledger", "x": 590, "y": 190, "description": "Which user granted which scopes to which client, when — auditable, revocable, and re-prompted when a tool needs a scope not yet granted." },
+      { "id": "binding", "label": "Audience Binding", "x": 810, "y": 125, "description": "aud pins each token to one resource server, so a token stolen from one MCP server can't be replayed against another or passed straight through to an upstream." }
+    ],
+    "edges": [
+      { "from": "metadata", "to": "dcr" },
+      { "from": "metadata", "to": "split" },
+      { "from": "split", "to": "exchange" },
+      { "from": "split", "to": "consent" },
+      { "from": "split", "to": "binding" }
+    ]
+  }
+}

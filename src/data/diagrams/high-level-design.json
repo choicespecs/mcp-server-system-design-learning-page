@@ -1,0 +1,24 @@
+{
+  "nodes": [
+    { "id": "client", "label": "MCP Client / Host", "x": 100, "y": 110, "description": "An LLM host app (Claude, an IDE, an agent). Opens one MCP session, negotiates capabilities, then sends tools/call and resources/read as JSON-RPC requests." },
+    { "id": "edge", "label": "Edge / API Gateway", "x": 320, "y": 110, "description": "Terminates TLS, applies coarse rate limits, validates the OAuth access token's signature and audience, and routes /mcp requests to a server node." },
+    { "id": "session", "label": "Session Router", "x": 540, "y": 110, "description": "Maps the Mcp-Session-Id header to the node currently holding that session's SSE stream, so server-to-client notifications go out the right socket." },
+    { "id": "server", "label": "MCP Server Node", "x": 760, "y": 110, "description": "Stateless JSON-RPC handler. Owns the capability registry (tool/resource/prompt schemas), validates params against JSON Schema, dispatches, and frames responses." },
+    { "id": "dispatch", "label": "Tool Dispatch + Sandbox", "x": 980, "y": 110, "description": "Runs the handler for a tools/call with a timeout and a concurrency permit, inside an isolate with no ambient credentials — only the caller's scoped token." },
+    { "id": "authz", "label": "Auth Server (OAuth 2.1)", "x": 320, "y": 250, "description": "Issues short-lived access tokens bound to this server's resource identifier. Handles the authorization-code + PKCE flow and user consent for scopes." },
+    { "id": "sessionstore", "label": "Session + Event Store", "x": 540, "y": 250, "description": "Redis: session metadata, client capabilities, subscriptions, and a per-stream event log so a dropped SSE connection can resume from Last-Event-ID." },
+    { "id": "cache", "label": "Resource Cache", "x": 760, "y": 250, "description": "Caches resources/read results and tools/list output keyed by upstream identity + version, invalidated by upstream change feeds into notifications/resources/updated." },
+    { "id": "upstream", "label": "Upstream Connectors", "x": 980, "y": 250, "description": "Pooled clients to the real systems — REST APIs, databases, SaaS — each with its own per-tenant credentials, timeout, and rate-limit budget." }
+  ],
+  "edges": [
+    { "from": "client", "to": "edge" },
+    { "from": "edge", "to": "authz" },
+    { "from": "edge", "to": "session" },
+    { "from": "session", "to": "server" },
+    { "from": "session", "to": "sessionstore" },
+    { "from": "server", "to": "dispatch" },
+    { "from": "server", "to": "cache" },
+    { "from": "dispatch", "to": "upstream" },
+    { "from": "cache", "to": "upstream" }
+  ]
+}

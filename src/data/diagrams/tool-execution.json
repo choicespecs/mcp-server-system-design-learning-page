@@ -1,0 +1,47 @@
+{
+  "basic": {
+    "nodes": [
+      { "id": "call", "label": "tools/call", "x": 120, "y": 115, "description": "Arrives on the request worker after schema validation." },
+      { "id": "await", "label": "await handler()", "x": 370, "y": 115, "description": "The handler runs in-process on the same event loop as the protocol code. No timeout, no limit on concurrency." },
+      { "id": "upstream", "label": "Upstream Call", "x": 620, "y": 115, "description": "A fetch or DB query with whatever default timeout the client library happens to have." },
+      { "id": "return", "label": "Return Result", "x": 850, "y": 115, "description": "Whatever the handler returns is serialized straight into the JSON-RPC response." }
+    ],
+    "edges": [
+      { "from": "call", "to": "await" },
+      { "from": "await", "to": "upstream" },
+      { "from": "await", "to": "return" }
+    ]
+  },
+  "scaled": {
+    "nodes": [
+      { "id": "call", "label": "tools/call", "x": 100, "y": 120, "description": "Carries a progressToken; may be paired with an Idempotency-Key for retry-safe retries." },
+      { "id": "permit", "label": "Concurrency Permit", "x": 320, "y": 120, "description": "A per-tenant and per-tool bulkhead. No permit within a short queue wait → busy error, so one hot tool can't starve the node." },
+      { "id": "deadline", "label": "Deadline Wrapper", "x": 540, "y": 120, "description": "Runs the handler under a hard wall-clock timeout with an AbortSignal; on expiry the handler is cancelled and an isError result is returned." },
+      { "id": "handler", "label": "Handler", "x": 760, "y": 120, "description": "Executes the work, calls the upstream, and emits notifications/progress against the progressToken while it runs." },
+      { "id": "idem", "label": "Idempotency Store", "x": 760, "y": 245, "description": "First call for a key inserts 'in-progress' and runs; a retry replays the stored result instead of re-running the side effect." }
+    ],
+    "edges": [
+      { "from": "call", "to": "permit" },
+      { "from": "permit", "to": "deadline" },
+      { "from": "deadline", "to": "handler" },
+      { "from": "handler", "to": "idem" }
+    ]
+  },
+  "advanced": {
+    "nodes": [
+      { "id": "call", "label": "tools/call", "x": 110, "y": 60, "description": "Dispatched to a pool of isolated workers rather than run on the protocol node itself." },
+      { "id": "isolate", "label": "Isolated Worker", "x": 340, "y": 60, "description": "V8 isolate / microVM / container with a CPU and memory cap. Crash or OOM kills the worker, not the node; the pool respawns it." },
+      { "id": "creds", "label": "Scoped Creds Only", "x": 570, "y": 60, "description": "The worker gets a short-lived, caller-scoped upstream token injected per call. No ambient API keys, no access to other tenants' secrets." },
+      { "id": "egress", "label": "Egress Allowlist", "x": 570, "y": 190, "description": "Outbound network from the worker is restricted to the declared upstream hosts for that tool, so a compromised handler can't exfiltrate or pivot." },
+      { "id": "breaker", "label": "Circuit Breaker", "x": 340, "y": 190, "description": "Per-upstream breaker + retry budget. Sustained upstream failure opens the breaker and fails calls fast instead of piling up." },
+      { "id": "cap", "label": "Result Size Cap", "x": 810, "y": 125, "description": "Handler output is truncated / rejected past a byte limit so a huge upstream response can't blow the context window or the node's memory." }
+    ],
+    "edges": [
+      { "from": "call", "to": "isolate" },
+      { "from": "isolate", "to": "creds" },
+      { "from": "isolate", "to": "egress" },
+      { "from": "isolate", "to": "breaker" },
+      { "from": "isolate", "to": "cap" }
+    ]
+  }
+}

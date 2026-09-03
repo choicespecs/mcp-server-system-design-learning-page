@@ -1,0 +1,207 @@
+---
+import AppShell from "../layouts/AppShell.astro";
+import OverviewDiagram from "../components/OverviewDiagram";
+import { withBase } from "../lib/url";
+import overviewDiagram from "../data/diagrams/high-level-design.json";
+---
+
+<AppShell title="Requirements" description="Functional requirements, non-functional requirements, and request flow for designing a remote MCP server.">
+  <header class="intro">
+    <p class="eyebrow">Before the diagrams</p>
+    <h1>Requirements & Request Flow</h1>
+    <p>
+      What the server has to do, what it has to be, and the sequence of
+      steps that connects the two — written down once so every subsystem
+      in this guide can be judged against the same bar.
+    </p>
+  </header>
+
+  <div class="prose">
+    <h2>The Three Parties</h2>
+    <p>
+      MCP is a client–server protocol. Name the participants before
+      anything else, and say which one you're building.
+    </p>
+    <ul>
+      <li><strong>Host / client</strong> — the LLM application (Claude, an IDE assistant, an agent runtime). It runs the model, decides which tools to call, and speaks MCP as a <em>client</em>: one client instance per server connection.</li>
+      <li><strong>MCP server</strong> — exposes tools, resources, and prompts over the protocol and executes calls against real systems. <em>This guide is written from here</em>, and specifically the remote, multi-tenant deployment of it.</li>
+      <li><strong>Upstream systems</strong> — the APIs, databases, and SaaS products the server actually integrates with. The server is a typed, governed gateway in front of them.</li>
+    </ul>
+
+    <h2>Functional Requirements</h2>
+
+    <h3>Core Requirements</h3>
+    <ul>
+      <li>A client can open a session: connect over a transport, send <code>initialize</code>, exchange protocol version and capabilities, and receive the server's <code>tools</code> / <code>resources</code> / <code>prompts</code> capability set.</li>
+      <li>A client can discover capabilities — <code>tools/list</code>, <code>resources/list</code>, <code>resources/templates/list</code>, <code>prompts/list</code> — with cursor pagination, and gets a <code>notifications/*/list_changed</code> when the set changes.</li>
+      <li>A client can invoke a tool with <code>tools/call</code>; arguments are validated against the tool's JSON Schema, a handler runs, and the response is structured content plus an <code>isError</code> flag.</li>
+      <li>A client can read a resource by URI, and <code>subscribe</code> to one so it receives <code>notifications/resources/updated</code> when it changes.</li>
+      <li>Long-running calls emit <code>notifications/progress</code>; either side can <code>cancel</code> an in-flight request by id.</li>
+      <li>Remote sessions are authorized with an OAuth 2.1 access token, and every tool call runs with only that user's scoped permissions to the upstream.</li>
+    </ul>
+
+    <h3>Below the line (out of scope)</h3>
+    <ul>
+      <li>The client-side agent loop and model sampling — including <code>sampling/createMessage</code> callbacks, which the client, not the server, implements.</li>
+      <li>The business logic of any specific integration — we build the framework that hosts handlers, not a particular one.</li>
+      <li>Server discovery, the public registry, and marketplace billing.</li>
+      <li>Local stdio servers as a shipped product (stdio is covered as a transport only).</li>
+    </ul>
+
+    <h2>Non-Functional Requirements</h2>
+    <p>
+      Before locking these in, size the system out loud, because scale is
+      what decides the session and streaming architecture. Say a popular
+      hosted server backs on the order of <strong>hundreds of thousands of
+      concurrent sessions</strong>, each mostly idle but holding an open
+      SSE stream, with a working set of <strong>a few thousand
+      tools/calls per second</strong> at peak. Discovery calls
+      (<code>tools/list</code>) are read-heavy and cacheable; tool calls
+      are the expensive path because each one fans out to an upstream that
+      has its own latency and rate limit. A simple tool should return in
+      <strong>tens of milliseconds of server overhead</strong> on top of
+      upstream time; a long one may stream progress for minutes. Session
+      state per connection is small (capabilities, subscriptions, a cursor
+      into an event log), so the constraint is <em>connection count and
+      routing</em>, not bytes.
+    </p>
+
+    <h3>Core Requirements</h3>
+    <ul>
+      <li>Typed boundaries: every inbound <code>params</code> object is schema-validated before a handler runs; every result is structured content, never an unbounded raw string.</li>
+      <li>Isolation: a tool handler runs with a hard wall-clock timeout, a concurrency permit, and only the caller's scoped credentials — a hostile or hung upstream degrades one call.</li>
+      <li>Resumable streaming: an SSE stream can be resumed from <code>Last-Event-ID</code> after a proxy or network drop, with no duplicated and no lost notifications.</li>
+      <li>Horizontal scalability: server nodes are interchangeable; a session can be served by any node that can reach the session store and re-attach its stream.</li>
+      <li>Multi-tenancy isolation: one tenant's tokens, rate-limit budget, cache entries, and upstream connections never bleed into another's.</li>
+      <li>Idempotency: a retried <code>tools/call</code> (same JSON-RPC id, same session) does not run the side effect twice.</li>
+    </ul>
+
+    <h3>Below the line (out of scope)</h3>
+    <ul>
+      <li>Strict global ordering of requests across a session — JSON-RPC allows out-of-order responses, and only per-request correlation by id is required.</li>
+      <li>Exactly-once delivery of notifications in the hard sense (at-least-once + client-side dedup on event id is the target).</li>
+      <li>Sub-millisecond dispatch overhead — the upstream call dominates.</li>
+    </ul>
+
+    <h2>Request Flow</h2>
+    <ol>
+      <li>The client opens a connection to <code>/mcp</code> with an OAuth access token and sends an <code>initialize</code> request; the server replies with its protocol version, capabilities, and a <code>Mcp-Session-Id</code>.</li>
+      <li>The client sends <code>notifications/initialized</code>, then <code>tools/list</code> and <code>resources/list</code>; the server serves these from a per-version cache.</li>
+      <li>The client sends <code>tools/call</code> with a name and arguments. The edge validates the token; the session router picks the node holding the session.</li>
+      <li>The server node validates arguments against the tool's JSON Schema, acquires a concurrency permit, and dispatches the handler inside an isolate with the caller's scoped upstream credentials.</li>
+      <li>The handler calls the upstream through a pooled, rate-limited connector; long calls emit <code>notifications/progress</code> on the session's SSE stream.</li>
+      <li>The result is framed as a JSON-RPC response with structured <code>content</code> and <code>isError</code>; each event written to the stream gets a monotonic id and is appended to the resumable event log.</li>
+      <li>If the client later <code>subscribe</code>s to a resource, an upstream change feed drives <code>notifications/resources/updated</code> and invalidates the cached read.</li>
+    </ol>
+
+    <h2>High-Level Design</h2>
+    <p>
+      With requirements set, sketch the minimal set of components that
+      satisfy them, wired to the flow above — not a generic "backend" box.
+    </p>
+    <OverviewDiagram client:visible config={overviewDiagram} accent="var(--color-accent-mint)" accentGlow="var(--glow-mint)" />
+
+    <h3>1. Speaking the Protocol — <code>POST /mcp</code></h3>
+    <p>
+      The edge terminates TLS and checks the token; the session router
+      maps <code>Mcp-Session-Id</code> to a node; the server node parses
+      the JSON-RPC envelope, runs the <code>initialize</code> handshake,
+      and holds the small per-session state and the SSE stream.{" "}
+      <a href={withBase("/subsystems/protocol-and-transport")} class="jump">Protocol & Transport →</a>{" "}
+      <a href={withBase("/subsystems/sessions-and-scaling")} class="jump">Sessions & Scaling →</a>
+    </p>
+
+    <h3>2. Listing & Invoking Capabilities — <code>tools/call</code></h3>
+    <p>
+      The capability registry holds every tool/resource/prompt schema;
+      <code>tools/list</code> is served from a per-version cache;
+      <code>tools/call</code> validates arguments, then hands off to
+      dispatch, which runs the handler with a timeout and a permit.{" "}
+      <a href={withBase("/subsystems/capability-model")} class="jump">The Capability Model →</a>{" "}
+      <a href={withBase("/subsystems/tool-execution")} class="jump">Tool Execution →</a>
+    </p>
+
+    <h3>3. Reaching Upstream Safely — connectors, cache, auth</h3>
+    <p>
+      Handlers reach real systems only through pooled, per-tenant
+      connectors with their own rate-limit budgets; resource reads are
+      cached and invalidated by upstream change feeds; every call carries
+      the caller's OAuth-scoped credentials and is rate-limited and
+      traced.{" "}
+      <a href={withBase("/subsystems/upstream-and-caching")} class="jump">Upstream & Caching →</a>{" "}
+      <a href={withBase("/subsystems/authorization-and-oauth")} class="jump">Authorization →</a>{" "}
+      <a href={withBase("/subsystems/safety-and-observability")} class="jump">Safety & Observability →</a>
+    </p>
+  </div>
+</AppShell>
+
+<style>
+  .intro {
+    margin-bottom: var(--space-7);
+    max-width: 680px;
+  }
+
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-accent-mint);
+    text-shadow: 0 0 8px var(--glow-mint);
+    margin-bottom: var(--space-2);
+  }
+
+  .intro h1 {
+    font-size: var(--text-2xl);
+    margin-bottom: var(--space-3);
+  }
+
+  .intro p:not(.eyebrow) {
+    color: var(--color-text-muted);
+  }
+
+  .prose ol {
+    list-style: none;
+    counter-reset: step;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+  }
+
+  .prose ol li {
+    counter-increment: step;
+    position: relative;
+    padding-left: var(--space-6);
+    color: var(--color-text-muted);
+  }
+
+  .prose ol li::before {
+    content: counter(step);
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--color-accent-mint);
+    color: var(--color-bg);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .prose .jump {
+    color: var(--color-accent-mint);
+    font-size: var(--text-sm);
+    white-space: nowrap;
+  }
+
+  .prose .jump:hover {
+    text-decoration: underline;
+  }
+</style>

@@ -1,0 +1,43 @@
+{
+  "basic": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 120, "y": 115, "description": "Connects once; keeps a GET /mcp SSE stream open for the life of the session." },
+      { "id": "node", "label": "Single Node", "x": 380, "y": 115, "description": "Holds sessions in a process-local Map: sessionId → { caps, subscriptions, sseResponse }. Server restart drops every session." },
+      { "id": "map", "label": "In-Memory Map", "x": 640, "y": 115, "description": "The SSE response object lives here, so only this process can push to this client. No horizontal scaling." }
+    ],
+    "edges": [
+      { "from": "client", "to": "node" },
+      { "from": "node", "to": "map" }
+    ]
+  },
+  "scaled": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 100, "y": 120, "description": "Echoes Mcp-Session-Id on every POST; holds one GET /mcp SSE stream." },
+      { "id": "router", "label": "Session Router", "x": 320, "y": 120, "description": "Looks up session:{id}.owner_node and forwards the request there — or lets any node handle a stateless POST and routes only stream traffic." },
+      { "id": "store", "label": "Session Store (Redis)", "x": 540, "y": 120, "description": "session:{id} = caps, subscriptions, owner_node, last_seen, event_seq. TTL refreshed per request; source of truth, not the node's memory." },
+      { "id": "owner", "label": "Owner Node", "x": 760, "y": 120, "description": "The one node currently holding this session's live SSE socket. Registered as owner_node in the store." },
+      { "id": "bus", "label": "Pub/Sub Bus", "x": 760, "y": 245, "description": "A notification generated on any node is published to channel session:{id}; the owner node is subscribed and writes it to the SSE socket." }
+    ],
+    "edges": [
+      { "from": "client", "to": "router" },
+      { "from": "router", "to": "store" },
+      { "from": "router", "to": "owner" },
+      { "from": "bus", "to": "owner" }
+    ]
+  },
+  "advanced": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 110, "y": 60, "description": "On reconnect, sends Last-Event-ID: <last seen> so it gets exactly the events it missed." },
+      { "id": "eventlog", "label": "Per-Stream Event Log", "x": 350, "y": 60, "description": "Every SSE event is appended to a capped Redis Stream keyed by session, with id = monotonic sequence. Retained for a short window." },
+      { "id": "resume", "label": "Resume Handler", "x": 590, "y": 60, "description": "GET /mcp with Last-Event-ID replays log entries after that id, then attaches the live tail. No gap, no dupes past client-side dedup." },
+      { "id": "failover", "label": "Owner Failover", "x": 350, "y": 190, "description": "Owner node dies → its SSE sockets drop → clients reconnect → a new node claims owner_node and resumes each stream from the event log." },
+      { "id": "backpressure", "label": "Slow-Consumer Guard", "x": 590, "y": 190, "description": "If a client can't keep up and its unacked backlog passes a limit, the server drops the stream; the client reconnects and resumes from the log." }
+    ],
+    "edges": [
+      { "from": "client", "to": "eventlog" },
+      { "from": "eventlog", "to": "resume" },
+      { "from": "eventlog", "to": "failover" },
+      { "from": "eventlog", "to": "backpressure" }
+    ]
+  }
+}

@@ -1,0 +1,468 @@
+---
+import AppShell from "../layouts/AppShell.astro";
+import { getCollection } from "astro:content";
+import { CATEGORY_META, type Category } from "../lib/categories";
+import { withBase } from "../lib/url";
+
+const subsystems = await getCollection("subsystems");
+
+const grouped = (Object.keys(CATEGORY_META) as Category[]).map((category) => ({
+  category,
+  meta: CATEGORY_META[category],
+  items: subsystems
+    .filter((s) => s.data.category === category)
+    .sort((a, b) => a.data.order - b.data.order),
+}));
+
+const core = [
+  {
+    method: "POST",
+    path: "/mcp   (initialize → JSON-RPC)",
+    subsystem: "protocol-and-transport",
+    subsystemLabel: "The Protocol & Transport Layer",
+    why: "Every interaction is a JSON-RPC 2.0 message over a transport, opened by an initialize handshake that negotiates protocol version and which capabilities each side supports. Getting the request/response/notification envelope and the session lifecycle right is the frame the rest of the design hangs on.",
+  },
+  {
+    method: "POST",
+    path: "tools/list · tools/call",
+    subsystem: "capability-model",
+    subsystemLabel: "Tools, Resources & Prompts — The Capability Model",
+    why: "The server advertises typed tools, readable resources, and prompt templates; the client lists them and invokes them by name with arguments checked against a JSON Schema. An invocation runs a handler against some real system and returns structured content the model can act on. This is what an MCP server actually is.",
+  },
+];
+
+const later = [
+  { label: "Tool execution & isolation", path: "handler runs with a timeout + scoped token, no ambient creds", subsystem: "tool-execution", subsystemLabel: "Tool Execution — Dispatch, Timeouts & Isolation" },
+  { label: "Sessions & scaling", path: "Mcp-Session-Id + SSE resume via Last-Event-ID", subsystem: "sessions-and-scaling", subsystemLabel: "Sessions & Scaling — Resumable Streams Across a Fleet" },
+  { label: "Upstream data & caching", path: "resources/read → pooled connector → cache", subsystem: "upstream-and-caching", subsystemLabel: "Upstream Data Sources & Caching" },
+  { label: "Authorization", path: "Authorization: Bearer <token>  (OAuth 2.1, audience-bound)", subsystem: "authorization-and-oauth", subsystemLabel: "Authorization — OAuth 2.1 & Multi-Tenancy" },
+  { label: "Safety & observability", path: "schema validation · rate limits · per-call tracing", subsystem: "safety-and-observability", subsystemLabel: "Safety, Rate Limiting & Observability" },
+];
+
+const outOfScope = [
+  "The MCP client / host application and its LLM sampling loop — this guide builds the server; the agent that decides which tools to call is a separate system.",
+  "Authoring the business logic behind any specific tool — we design the framework that hosts tools and resources, not a particular GitHub or Postgres integration.",
+  "The language model itself, prompt construction, and context-window management — consumers of what the server returns, not part of it.",
+  "Local single-user stdio servers as an end product — stdio is covered as a transport, but the design target is a remote, multi-tenant service.",
+  "Server marketplace, discovery, and the public registry — organizational concerns around the server, not the request path.",
+];
+
+const priorities = [
+  {
+    label: "Typed, validated boundaries in both directions",
+    detail: "The caller is an LLM that will act on whatever it gets back, so every tools/call argument is validated against the tool's JSON Schema before a handler runs, and every result is structured content with an explicit isError — never a raw string that might be a stack trace or an injection payload.",
+  },
+  {
+    label: "Tool execution is isolated and bounded",
+    detail: "A tool handler is arbitrary work reachable from a chat message. It runs with only the caller's scoped credentials, a hard wall-clock timeout, and a concurrency permit — so a slow or hostile upstream degrades one call, not the node.",
+  },
+  {
+    label: "Streaming survives a dropped connection",
+    detail: "Long tool calls emit progress, and resource subscriptions emit notifications/resources/updated, both over SSE. The transport must be resumable from a Last-Event-ID after a proxy or a laptop lid kills the socket — best-effort delivery is not enough for a multi-minute call.",
+  },
+];
+---
+
+<AppShell title="Home">
+  <header class="intro">
+    <h1>MCP Server System Design</h1>
+    <p>
+      An interview-scoped walkthrough of how a remote Model Context
+      Protocol server is structured — the JSON-RPC protocol and transport,
+      the tool/resource/prompt capability model, tool execution and
+      isolation, session scaling, upstream caching, and authorization. Each
+      subsystem is built up from the naive first-pass answer to the
+      scaled, production-shaped version, the way you'd actually talk
+      through it in a room.
+    </p>
+  </header>
+
+  <section class="scope">
+    <p class="eyebrow">Minute one — before any subsystem</p>
+    <h2>Scoping "Design an MCP Server"</h2>
+    <p class="lede">
+      "An MCP server" can mean a 50-line stdio script or a hosted service
+      that fronts a company's APIs for millions of agent sessions. Pick the
+      hard version and say so: "I'll design a <em>remote</em> MCP server —
+      a multi-tenant HTTP service. I'll start with the protocol frame:
+      JSON-RPC 2.0 messages over a transport, opened by a capability
+      handshake. Then the capability model — typed tools, resources, and
+      prompts the client can list and invoke. That's the contract and the
+      request path in miniature. I'll name what's missing and expand into
+      it once this holds up."
+    </p>
+
+    <h3 class="section-label">The core — say this first</h3>
+    <ol class="endpoints">
+      {
+        core.map((ep) => (
+          <li>
+            <div class="endpoint-head">
+              <span class={`method ${ep.method === "GET" ? "get" : "index"}`}>{ep.method}</span>
+              <code class="path">{ep.path}</code>
+            </div>
+            <p class="why">
+              {ep.why}{" "}
+              <a href={withBase(`/subsystems/${ep.subsystem}`)} class="jump">
+                {ep.subsystemLabel} →
+              </a>
+            </p>
+          </li>
+        ))
+      }
+    </ol>
+
+    <h3 class="section-label">Expand on later</h3>
+    <p class="later-intro">
+      Named up front so the interviewer knows you know they exist — detailed
+      only once the core holds up, or if they ask. Session management and
+      isolation in particular are worth raising within a minute or two, not
+      saved for the end. Each one is a real subsystem in this guide.
+    </p>
+    <ul class="later-list">
+      {
+        later.map((item) => (
+          <li>
+            <span class="later-label">{item.label}</span>
+            <code class="later-path">{item.path}</code>
+            <a href={withBase(`/subsystems/${item.subsystem}`)} class="jump">
+              {item.subsystemLabel} →
+            </a>
+          </li>
+        ))
+      }
+    </ul>
+
+    <div class="scope-secondary">
+      <div class="scope-box">
+        <h3 class="section-label">Explicitly out of scope</h3>
+        <ul>
+          {outOfScope.map((item) => <li>{item}</li>)}
+        </ul>
+      </div>
+      <div class="scope-box">
+        <h3 class="section-label">Non-functional priorities</h3>
+        <ul class="priorities">
+          {
+            priorities.map((p) => (
+              <li>
+                <strong>{p.label}.</strong> {p.detail}
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </div>
+
+    <p class="vocalize">
+      <strong>How to open with this out loud:</strong> name the three
+      parties — the host/client, the MCP server you're building, and the
+      upstream systems it fronts. Say the server is stateless request
+      handling plus a small amount of per-session state (capabilities,
+      subscriptions, an SSE stream). Then name the two core pieces —
+      protocol frame and capability model — say why each earns its place,
+      and rattle off the "expand on later" list in one breath. That's what
+      signals you're scoping deliberately, not stalling.
+    </p>
+  </section>
+
+  {
+    grouped.map(({ category, meta, items }) => (
+      <section class="category">
+        <h2 style={`color: ${meta.color}`}>{meta.label}</h2>
+        {items.length > 0 ? (
+          <div class="grid">
+            {items.map((item) => (
+              <a href={withBase(`/subsystems/${item.id}`)} class="card" style={`--accent: ${meta.color}; --accent-glow: ${meta.glow};`}>
+                <span class="card-bar" />
+                <h3>{item.data.title}</h3>
+                <p>{item.data.teaser}</p>
+              </a>
+            ))}
+          </div>
+        ) : (
+          <p class="empty">// not yet documented</p>
+        )}
+      </section>
+    ))
+  }
+</AppShell>
+
+<style>
+  .intro {
+    margin-bottom: var(--space-7);
+    max-width: 640px;
+  }
+
+  .intro h1 {
+    font-size: var(--text-2xl);
+    margin-bottom: var(--space-3);
+  }
+
+  .intro p {
+    color: var(--color-text-muted);
+    font-size: var(--text-base);
+  }
+
+  .scope {
+    margin-bottom: var(--space-8);
+    padding: var(--space-6);
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-card);
+  }
+
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-accent-mint);
+    text-shadow: 0 0 8px var(--glow-mint);
+    margin-bottom: var(--space-2);
+  }
+
+  .scope h2 {
+    font-size: var(--text-xl);
+    margin-bottom: var(--space-3);
+  }
+
+  .lede {
+    color: var(--color-text-muted);
+    max-width: 720px;
+    margin-bottom: var(--space-6);
+  }
+
+  .section-label {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: var(--space-3);
+  }
+
+  .endpoints {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-6);
+  }
+
+  .endpoints li {
+    padding: var(--space-3) var(--space-4);
+    background: var(--color-surface-secondary);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+  }
+
+  .endpoint-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    margin-bottom: var(--space-2);
+  }
+
+  .method {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-sm);
+    border: 1px solid currentColor;
+  }
+
+  .method.get {
+    color: var(--color-accent-mint);
+    background: color-mix(in srgb, var(--color-accent-mint) 12%, transparent);
+  }
+
+  .method.index {
+    color: var(--color-accent-pink);
+    background: color-mix(in srgb, var(--color-accent-pink) 12%, transparent);
+  }
+
+  .path {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--color-text);
+  }
+
+  .why {
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+  }
+
+  .jump {
+    color: var(--color-accent-mint);
+    white-space: nowrap;
+  }
+
+  .jump:hover {
+    text-decoration: underline;
+  }
+
+  .later-intro {
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    max-width: 640px;
+    margin-bottom: var(--space-3);
+  }
+
+  .later-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    margin-bottom: var(--space-6);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .later-list li {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-3);
+    padding: var(--space-2) var(--space-1);
+    border-bottom: 1px solid var(--color-border);
+    font-size: var(--text-sm);
+  }
+
+  .later-label {
+    color: var(--color-text);
+    font-weight: 500;
+    flex: 0 0 auto;
+    min-width: 130px;
+  }
+
+  .later-path {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-text-muted);
+    flex: 1;
+  }
+
+  .scope-secondary {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-5);
+    margin-bottom: var(--space-6);
+  }
+
+  .scope-box ul {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .scope-box li {
+    position: relative;
+    padding-left: var(--space-4);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+  }
+
+  .scope-box li::before {
+    content: "›";
+    position: absolute;
+    left: 0;
+    color: var(--color-accent-pink);
+  }
+
+  .priorities li::before {
+    color: var(--color-accent-amber);
+  }
+
+  .scope-box li strong {
+    color: var(--color-text);
+  }
+
+  .vocalize {
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    border-top: 1px solid var(--color-border);
+    padding-top: var(--space-5);
+  }
+
+  .vocalize strong {
+    color: var(--color-text);
+  }
+
+  @media (max-width: 700px) {
+    .scope {
+      padding: var(--space-4);
+    }
+
+    .scope-secondary {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .category {
+    margin-bottom: var(--space-7);
+  }
+
+  .category h2 {
+    font-size: var(--text-sm);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    margin-bottom: var(--space-4);
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: var(--space-4);
+  }
+
+  .card {
+    position: relative;
+    display: block;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    padding: var(--space-5);
+    box-shadow: var(--shadow-card);
+    transition: transform var(--transition-fast), box-shadow var(--transition-fast), border-color var(--transition-fast);
+    overflow: hidden;
+  }
+
+  .card-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: var(--accent);
+  }
+
+  .card:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent);
+    box-shadow: 0 0 16px var(--accent-glow), var(--shadow-card);
+  }
+
+  .card h3 {
+    font-size: var(--text-base);
+    margin-bottom: var(--space-2);
+  }
+
+  .card p {
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+  }
+
+  .empty {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
+    border: 1px dashed var(--color-border);
+    border-radius: var(--radius-md);
+    padding: var(--space-4);
+  }
+</style>

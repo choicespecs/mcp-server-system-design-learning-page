@@ -1,0 +1,43 @@
+{
+  "basic": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 110, "y": 115, "description": "Spawns the server as a child process and writes JSON-RPC requests to its stdin, one JSON object per line." },
+      { "id": "pipe", "label": "stdio Pipe", "x": 360, "y": 115, "description": "Newline-delimited JSON over stdin/stdout. No framing beyond the newline; stderr is free-form logging. Exactly one client, exactly one server." },
+      { "id": "loop", "label": "Server Read Loop", "x": 620, "y": 115, "description": "Single process: read a line, parse JSON-RPC, match method to a handler, write one response line. Requests handled one at a time." }
+    ],
+    "edges": [
+      { "from": "client", "to": "pipe" },
+      { "from": "pipe", "to": "loop" }
+    ]
+  },
+  "scaled": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 100, "y": 120, "description": "Opens an HTTPS connection. Sends each JSON-RPC request as POST /mcp; keeps a GET /mcp open to receive server-initiated messages." },
+      { "id": "post", "label": "POST /mcp", "x": 320, "y": 120, "description": "Request channel. Body is one JSON-RPC message (or a batch). Response is either a single JSON body or an SSE stream if the server wants to stream." },
+      { "id": "node", "label": "Server Node", "x": 540, "y": 120, "description": "Parses the envelope, dispatches, and decides per request whether to answer inline or open an SSE response stream for progress + result." },
+      { "id": "sse", "label": "GET /mcp  (SSE)", "x": 760, "y": 120, "description": "Long-lived server-to-client channel for notifications and for responses to requests the server chose to stream. Each event carries an id." },
+      { "id": "sid", "label": "Mcp-Session-Id", "x": 760, "y": 245, "description": "Returned on the initialize response; echoed on every later request so the fleet can route the session to the node holding its stream." }
+    ],
+    "edges": [
+      { "from": "client", "to": "post" },
+      { "from": "post", "to": "node" },
+      { "from": "node", "to": "sse" },
+      { "from": "node", "to": "sid" }
+    ]
+  },
+  "advanced": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 110, "y": 60, "description": "Sends initialize with the newest protocol version it supports and its client capabilities (roots, sampling, elicitation)." },
+      { "id": "init", "label": "initialize", "x": 350, "y": 60, "description": "The handshake request. Server replies with the highest version it also supports, its server capabilities, and serverInfo. No other request may precede it." },
+      { "id": "negotiate", "label": "Version Negotiate", "x": 590, "y": 60, "description": "If the client's version is unknown, the server responds with one it does support; the client disconnects if it can't accept that. Later HTTP requests carry MCP-Protocol-Version." },
+      { "id": "caps", "label": "Capability Set", "x": 590, "y": 190, "description": "Each side only sends messages the other advertised: no tools/call unless the server declared tools; no sampling/createMessage unless the client declared sampling." },
+      { "id": "compat", "label": "Legacy Transport", "x": 350, "y": 190, "description": "Older clients speak the 2024-11-05 HTTP+SSE two-endpoint transport. A shim maps them onto the same handlers so one server serves both." }
+    ],
+    "edges": [
+      { "from": "client", "to": "init" },
+      { "from": "init", "to": "negotiate" },
+      { "from": "init", "to": "caps" },
+      { "from": "compat", "to": "caps" }
+    ]
+  }
+}

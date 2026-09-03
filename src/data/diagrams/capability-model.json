@@ -1,0 +1,45 @@
+{
+  "basic": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 110, "y": 115, "description": "Calls tools/list once at startup, then tools/call with a name and an arguments object." },
+      { "id": "list", "label": "tools/list", "x": 350, "y": 115, "description": "Returns a hardcoded array of tool descriptors literally embedded in the handler. No pagination, no versioning." },
+      { "id": "switch", "label": "call → switch(name)", "x": 600, "y": 115, "description": "A big switch statement maps the tool name to a function. Arguments are passed through unchecked." },
+      { "id": "fn", "label": "Handler Fn", "x": 840, "y": 115, "description": "Does the work and returns a string. Errors throw and become a JSON-RPC protocol error." }
+    ],
+    "edges": [
+      { "from": "client", "to": "list" },
+      { "from": "list", "to": "switch" },
+      { "from": "switch", "to": "fn" }
+    ]
+  },
+  "scaled": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 100, "y": 120, "description": "Pages through tools/list with a cursor; calls tools/call, resources/read (by URI), and prompts/get." },
+      { "id": "registry", "label": "Capability Registry", "x": 320, "y": 120, "description": "One entry per tool/resource/prompt: name, JSON Schema for input + output, annotations (readOnly, destructive), and a handler reference." },
+      { "id": "validate", "label": "Schema Validate", "x": 540, "y": 120, "description": "tools/call arguments are checked against inputSchema before dispatch; a mismatch is a structured tool error, not a crash." },
+      { "id": "dispatch", "label": "Dispatch", "x": 760, "y": 120, "description": "Looks up the handler, runs it, and wraps the return as content blocks + structuredContent + isError." },
+      { "id": "resources", "label": "Resource Provider", "x": 760, "y": 245, "description": "resources/list and resources/templates/list (RFC 6570 URI templates); resources/read resolves a URI to text or blob contents." }
+    ],
+    "edges": [
+      { "from": "client", "to": "registry" },
+      { "from": "registry", "to": "validate" },
+      { "from": "validate", "to": "dispatch" },
+      { "from": "registry", "to": "resources" }
+    ]
+  },
+  "advanced": {
+    "nodes": [
+      { "id": "client", "label": "MCP Client", "x": 110, "y": 60, "description": "Holds a cached tool list; re-lists on notifications/tools/list_changed; subscribes to specific resource URIs." },
+      { "id": "versioned", "label": "Versioned Registry", "x": 350, "y": 60, "description": "Capability set is per tenant + per token scope + per release. A digest of the set is the cache key for tools/list responses." },
+      { "id": "changed", "label": "list_changed", "x": 590, "y": 60, "description": "When a deploy or a per-tenant toggle changes the visible set, the server emits notifications/tools/list_changed; the client re-fetches." },
+      { "id": "subscribe", "label": "subscribe / updated", "x": 590, "y": 190, "description": "resources/subscribe registers interest in a URI; an upstream change feed drives notifications/resources/updated and cache invalidation." },
+      { "id": "cursor", "label": "Opaque Cursor", "x": 350, "y": 190, "description": "Pagination cursor is a signed token encoding the registry version + offset, so a page walk is stable even across a mid-walk deploy." }
+    ],
+    "edges": [
+      { "from": "client", "to": "versioned" },
+      { "from": "versioned", "to": "changed" },
+      { "from": "versioned", "to": "cursor" },
+      { "from": "versioned", "to": "subscribe" }
+    ]
+  }
+}

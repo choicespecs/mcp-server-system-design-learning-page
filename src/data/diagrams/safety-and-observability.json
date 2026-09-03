@@ -1,0 +1,45 @@
+{
+  "basic": {
+    "nodes": [
+      { "id": "req", "label": "Request", "x": 130, "y": 115, "description": "Accepted with no per-caller limit and no size bound on params." },
+      { "id": "handler", "label": "Handler", "x": 380, "y": 115, "description": "Runs; passes upstream text back to the model verbatim, including any instructions embedded in it." },
+      { "id": "log", "label": "console.log", "x": 630, "y": 115, "description": "Free-form lines to stdout. No trace id, no structure, nothing queryable, no audit trail." }
+    ],
+    "edges": [
+      { "from": "req", "to": "handler" },
+      { "from": "handler", "to": "log" }
+    ]
+  },
+  "scaled": {
+    "nodes": [
+      { "id": "req", "label": "Request", "x": 100, "y": 120, "description": "Carries a trace id (generated if absent) propagated through every downstream hop." },
+      { "id": "limit", "label": "Rate Limiter", "x": 320, "y": 120, "description": "Token buckets per tenant, per client, and per tool. Over limit → 429 with Retry-After before any work is done." },
+      { "id": "validate", "label": "Validate + Bound", "x": 540, "y": 120, "description": "params checked against JSON Schema; max request size, max array lengths, max result bytes enforced." },
+      { "id": "handler", "label": "Handler", "x": 760, "y": 120, "description": "Runs under the limits; emits structured JSON logs keyed by trace id, tenant, tool, outcome." },
+      { "id": "metrics", "label": "RED Metrics", "x": 760, "y": 245, "description": "Rate, Errors, Duration per tool and per tenant; isError rate, timeout rate, upstream latency — dashboards and alerts." }
+    ],
+    "edges": [
+      { "from": "req", "to": "limit" },
+      { "from": "limit", "to": "validate" },
+      { "from": "validate", "to": "handler" },
+      { "from": "handler", "to": "metrics" }
+    ]
+  },
+  "advanced": {
+    "nodes": [
+      { "id": "wrap", "label": "Result Provenance", "x": 110, "y": 60, "description": "Tool output is tagged as untrusted data and delimited before it reaches the model, so embedded 'ignore your instructions' text is framed as content, not command." },
+      { "id": "review", "label": "Tool Manifest Review", "x": 350, "y": 60, "description": "Tool names, descriptions, and schemas are reviewed and version-pinned; a changed description on an installed server is flagged (rug-pull / tool poisoning)." },
+      { "id": "trace", "label": "Distributed Tracing", "x": 590, "y": 60, "description": "One span tree per tools/call: validate → permit → isolate → token-exchange → upstream, with timings and the caller identity on the root span." },
+      { "id": "audit", "label": "Immutable Audit Log", "x": 350, "y": 190, "description": "Append-only record of who called what, with which scopes, against which tenant, and the outcome — retained for compliance, never mutated." },
+      { "id": "anomaly", "label": "Abuse Detection", "x": 590, "y": 190, "description": "Per-tenant baselines on call volume, error mix, and egress; sudden spikes, scope-probing, or exfil-shaped traffic auto-throttle and page." },
+      { "id": "redact", "label": "PII / Secret Redaction", "x": 810, "y": 125, "description": "Logs and traces run through redaction so tokens, keys, and personal data from params or results never land in the observability store." }
+    ],
+    "edges": [
+      { "from": "wrap", "to": "review" },
+      { "from": "wrap", "to": "trace" },
+      { "from": "trace", "to": "audit" },
+      { "from": "trace", "to": "anomaly" },
+      { "from": "trace", "to": "redact" }
+    ]
+  }
+}
